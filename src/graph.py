@@ -10,6 +10,7 @@ from src.planner import create_plan
 from src.schemas import ExecutionPlan, Subtask
 from src.tools.registry import build_default_registry
 from src.memory.long_term import LongTermMemory
+from src.observability import trace_step
 
 MEMORY = LongTermMemory()
 # Shared tool registry across specialist executions
@@ -33,21 +34,22 @@ class OrchestratorState(TypedDict):
 
 def plan_node(state: OrchestratorState) -> dict:
     """Node 1: Supervisor recalls similar past runs and decomposes the goal."""
-    print("\n[Memory] Querying ChromaDB for similar past executions...")
-    past_runs = MEMORY.recall_similar(state["user_goal"], top_k=2)
-    print(f"[Memory] Retrieved {len(past_runs)} relevant past execution(s).")
+    with trace_step("node.planner", {"goal": state["user_goal"][:100]}):
+        print("\n[Memory] Querying ChromaDB for similar past executions...")
+        past_runs = MEMORY.recall_similar(state["user_goal"], top_k=2)
+        print(f"[Memory] Retrieved {len(past_runs)} relevant past execution(s).")
 
-    print("[Supervisor] Decomposing goal into execution plan...")
-    plan = create_plan(state["user_goal"], past_experiences=past_runs)
-    print(f"[Supervisor] Created {len(plan.subtasks)} subtasks (confidence: {plan.confidence_score:.2f}).")
-    return {
-        "plan": plan,
-        "current_step_idx": 0,
-        "completed_outputs": {},
-        "current_output": "",
-        "review_feedback": "",
-        "retry_count": 0,
-    }   
+        print("[Supervisor] Decomposing goal into execution plan...")
+        plan = create_plan(state["user_goal"], past_experiences=past_runs)
+        print(f"[Supervisor] Created {len(plan.subtasks)} subtasks (confidence: {plan.confidence_score:.2f}).")
+        return {
+            "plan": plan,
+            "current_step_idx": 0,
+            "completed_outputs": {},
+            "current_output": "",
+            "review_feedback": "",
+            "retry_count": 0,
+        }
 
 
 def approval_gate_node(state: OrchestratorState) -> dict:
@@ -56,79 +58,90 @@ def approval_gate_node(state: OrchestratorState) -> dict:
     idx = state["current_step_idx"]
     subtask = plan.subtasks[idx]
 
-    # Trigger HITL pause if flagged risky OR if overall plan confidence is low on step 1
-    needs_pause = subtask.requires_human_approval or (idx == 0 and plan.confidence_score < 0.7)
+    with trace_step(
+        "node.approval_gate",
+        {"step_id": subtask.step_id, "specialist": subtask.assigned_specialist},
+    ) as span:
+        needs_pause = subtask.requires_human_approval or (idx == 0 and plan.confidence_score < 0.7)
+        span.set_attribute("paused_for_hitl", needs_pause)
 
-    if not needs_pause:
+        if not needs_pause:
+            return {}
+
+        # Freeze graph execution here and surface payload to the caller
+        human_decision = interrupt(
+            {
+                "step_id": subtask.step_id,
+                "title": subtask.title,
+                "specialist": subtask.assigned_specialist,
+                "instructions": subtask.instructions,
+                "message": "Approval required before executing this subtask.",
+            }
+        )
+
+        # Execution resumes here when Command(resume=...) is called
+        if not human_decision.get("approved", False):
+            reason = human_decision.get("notes", "Rejected by human operator.")
+            updated_outputs = dict(state["completed_outputs"])
+            updated_outputs[subtask.step_id] = f"[BLOCKED BY HUMAN]: {reason}"
+            print(f"[HITL] Step {subtask.step_id} rejected. Skipping execution.")
+            return {
+                "completed_outputs": updated_outputs,
+                "current_step_idx": idx + 1,
+                "retry_count": 0,
+                "review_feedback": "",
+            }
+
+        print(f"[HITL] Step {subtask.step_id} approved by human operator.")
         return {}
-
-    # Freeze graph execution here and surface payload to the caller
-    human_decision = interrupt(
-        {
-            "step_id": subtask.step_id,
-            "title": subtask.title,
-            "specialist": subtask.assigned_specialist,
-            "instructions": subtask.instructions,
-            "message": "Approval required before executing this subtask.",
-        }
-    )
-
-    # Execution resumes here when Command(resume=...) is called
-    if not human_decision.get("approved", False):
-        reason = human_decision.get("notes", "Rejected by human operator.")
-        updated_outputs = dict(state["completed_outputs"])
-        updated_outputs[subtask.step_id] = f"[BLOCKED BY HUMAN]: {reason}"
-        print(f"[HITL] Step {subtask.step_id} rejected. Skipping execution.")
-        return {
-            "completed_outputs": updated_outputs,
-            "current_step_idx": idx + 1,
-            "retry_count": 0,
-            "review_feedback": "",
-        }
-
-    print(f"[HITL] Step {subtask.step_id} approved by human operator.")
-    return {}
 
 
 def execute_node(state: OrchestratorState) -> dict:
     """Node 3: Runs the assigned specialist with context from prior dependent steps."""
     plan = state["plan"]
     subtask = plan.subtasks[state["current_step_idx"]]
+    attempt_num = state["retry_count"] + 1
 
-    # Inject outputs from earlier subtasks listed in depends_on
-    dep_context_lines = []
-    for dep_id in subtask.depends_on:
-        if dep_id in state["completed_outputs"]:
-            dep_context_lines.append(
-                f"--- Output from Step {dep_id} ---\n{state['completed_outputs'][dep_id]}"
+    with trace_step(
+        "node.execute",
+        {
+            "step_id": subtask.step_id,
+            "specialist": subtask.assigned_specialist,
+            "attempt": attempt_num,
+        },
+    ):
+        dep_context_lines = []
+        for dep_id in subtask.depends_on:
+            if dep_id in state["completed_outputs"]:
+                dep_context_lines.append(
+                    f"--- Output from Step {dep_id} ---\n{state['completed_outputs'][dep_id]}"
+                )
+
+        enriched_instructions = subtask.instructions
+        if dep_context_lines:
+            enriched_instructions += "\n\nContext from completed prerequisite steps:\n" + "\n\n".join(dep_context_lines)
+
+        if state["review_feedback"]:
+            enriched_instructions += (
+                f"\n\nIMPORTANT - Your previous attempt was rejected by the Reviewer. "
+                f"Fix these issues:\n{state['review_feedback']}"
             )
 
-    enriched_instructions = subtask.instructions
-    if dep_context_lines:
-        enriched_instructions += "\n\nContext from completed prerequisite steps:\n" + "\n\n".join(dep_context_lines)
-
-    # If the Reviewer rejected the previous attempt, attach its feedback so the specialist fixes it
-    if state["review_feedback"]:
-        enriched_instructions += (
-            f"\n\nIMPORTANT - Your previous attempt was rejected by the Reviewer. "
-            f"Fix these issues:\n{state['review_feedback']}"
+        enriched_subtask = Subtask(
+            step_id=subtask.step_id,
+            title=subtask.title,
+            assigned_specialist=subtask.assigned_specialist,
+            instructions=enriched_instructions,
+            depends_on=subtask.depends_on,
+            requires_human_approval=subtask.requires_human_approval,
         )
 
-    enriched_subtask = Subtask(
-        step_id=subtask.step_id,
-        title=subtask.title,
-        assigned_specialist=subtask.assigned_specialist,
-        instructions=enriched_instructions,
-        depends_on=subtask.depends_on,
-        requires_human_approval=subtask.requires_human_approval,
-    )
-
-    print(
-        f"\n[Executor] Running Step {subtask.step_id}/{len(plan.subtasks)}: "
-        f"'{subtask.title}' ({subtask.assigned_specialist}, attempt {state['retry_count'] + 1})"
-    )
-    output = run_specialist_subtask(enriched_subtask, REGISTRY)
-    return {"current_output": output}
+        print(
+            f"\n[Executor] Running Step {subtask.step_id}/{len(plan.subtasks)}: "
+            f"'{subtask.title}' ({subtask.assigned_specialist}, attempt {attempt_num})"
+        )
+        output = run_specialist_subtask(enriched_subtask, REGISTRY)
+        return {"current_output": output}
 
 
 def review_node(state: OrchestratorState) -> dict:
@@ -137,47 +150,56 @@ def review_node(state: OrchestratorState) -> dict:
     idx = state["current_step_idx"]
     subtask = plan.subtasks[idx]
 
-    review = review_subtask_output(subtask, state["current_output"])
-    print(f"[Reviewer] Step {subtask.step_id} -> passed={review.passed} (score={review.score:.2f})")
+    with trace_step(
+        "node.review",
+        {"step_id": subtask.step_id, "specialist": subtask.assigned_specialist},
+    ) as span:
+        review = review_subtask_output(subtask, state["current_output"])
+        span.set_attribute("passed", review.passed)
+        span.set_attribute("score", review.score)
 
-    if review.passed or state["retry_count"] >= MAX_RETRIES_PER_STEP:
-        if not review.passed:
-            print(f"[Reviewer] Max retries reached for Step {subtask.step_id}; accepting best output.")
-        updated_outputs = dict(state["completed_outputs"])
-        updated_outputs[subtask.step_id] = state["current_output"]
+        print(f"[Reviewer] Step {subtask.step_id} -> passed={review.passed} (score={review.score:.2f})")
+
+        if review.passed or state["retry_count"] >= MAX_RETRIES_PER_STEP:
+            if not review.passed:
+                print(f"[Reviewer] Max retries reached for Step {subtask.step_id}; accepting best output.")
+            updated_outputs = dict(state["completed_outputs"])
+            updated_outputs[subtask.step_id] = state["current_output"]
+            return {
+                "completed_outputs": updated_outputs,
+                "current_step_idx": idx + 1,
+                "retry_count": 0,
+                "review_feedback": "",
+            }
+
+        print(f"[Reviewer] Rejecting Step {subtask.step_id}. Feedback: {review.feedback}")
         return {
-            "completed_outputs": updated_outputs,
-            "current_step_idx": idx + 1,
-            "retry_count": 0,
-            "review_feedback": "",
+            "retry_count": state["retry_count"] + 1,
+            "review_feedback": review.feedback,
         }
-
-    print(f"[Reviewer] Rejecting Step {subtask.step_id}. Feedback: {review.feedback}")
-    return {
-        "retry_count": state["retry_count"] + 1,
-        "review_feedback": review.feedback,
-    }
 
 
 def synthesize_node(state: OrchestratorState) -> dict:
     """Node 5: Compiles final deliverable and saves experience to long-term memory."""
     plan = state["plan"]
-    sections = [f"# Execution Summary: {plan.goal}\n"]
-    plan_lines = []
-    for subtask in plan.subtasks:
-        result = state["completed_outputs"].get(subtask.step_id, "No output recorded.")
-        sections.append(f"## Step {subtask.step_id}: {subtask.title} ({subtask.assigned_specialist})\n{result}")
-        plan_lines.append(f"- Step {subtask.step_id} ({subtask.assigned_specialist}): {subtask.title}")
 
-    final_report = "\n\n".join(sections)
+    with trace_step("node.synthesize", {"total_steps": len(plan.subtasks)}):
+        sections = [f"# Execution Summary: {plan.goal}\n"]
+        plan_lines = []
+        for subtask in plan.subtasks:
+            result = state["completed_outputs"].get(subtask.step_id, "No output recorded.")
+            sections.append(f"## Step {subtask.step_id}: {subtask.title} ({subtask.assigned_specialist})\n{result}")
+            plan_lines.append(f"- Step {subtask.step_id} ({subtask.assigned_specialist}): {subtask.title}")
 
-    MEMORY.save_experience(
-        goal=plan.goal,
-        plan_summary="\n".join(plan_lines),
-        final_answer=final_report,
-    )
-    print("[Memory] Saved completed execution plan to ChromaDB.")
-    return {"final_answer": final_report}
+        final_report = "\n\n".join(sections)
+
+        MEMORY.save_experience(
+            goal=plan.goal,
+            plan_summary="\n".join(plan_lines),
+            final_answer=final_report,
+        )
+        print("[Memory] Saved completed execution plan to ChromaDB.")
+        return {"final_answer": final_report}
 
 
 # --- CONDITIONAL ROUTING EDGES ---
