@@ -9,7 +9,9 @@ from src.agents.reviewer import review_subtask_output
 from src.planner import create_plan
 from src.schemas import ExecutionPlan, Subtask
 from src.tools.registry import build_default_registry
+from src.memory.long_term import LongTermMemory
 
+MEMORY = LongTermMemory()
 # Shared tool registry across specialist executions
 REGISTRY = build_default_registry()
 MAX_RETRIES_PER_STEP = 2
@@ -30,9 +32,13 @@ class OrchestratorState(TypedDict):
 # --- GRAPH NODES ---
 
 def plan_node(state: OrchestratorState) -> dict:
-    """Node 1: Supervisor decomposes the user goal into a structured DAG."""
-    print("\n[Supervisor] Decomposing goal into execution plan...")
-    plan = create_plan(state["user_goal"])
+    """Node 1: Supervisor recalls similar past runs and decomposes the goal."""
+    print("\n[Memory] Querying ChromaDB for similar past executions...")
+    past_runs = MEMORY.recall_similar(state["user_goal"], top_k=2)
+    print(f"[Memory] Retrieved {len(past_runs)} relevant past execution(s).")
+
+    print("[Supervisor] Decomposing goal into execution plan...")
+    plan = create_plan(state["user_goal"], past_experiences=past_runs)
     print(f"[Supervisor] Created {len(plan.subtasks)} subtasks (confidence: {plan.confidence_score:.2f}).")
     return {
         "plan": plan,
@@ -41,7 +47,7 @@ def plan_node(state: OrchestratorState) -> dict:
         "current_output": "",
         "review_feedback": "",
         "retry_count": 0,
-    }
+    }   
 
 
 def approval_gate_node(state: OrchestratorState) -> dict:
@@ -154,14 +160,23 @@ def review_node(state: OrchestratorState) -> dict:
 
 
 def synthesize_node(state: OrchestratorState) -> dict:
-    """Node 5: Compiles all completed subtask outputs into a final deliverable."""
+    """Node 5: Compiles final deliverable and saves experience to long-term memory."""
     plan = state["plan"]
     sections = [f"# Execution Summary: {plan.goal}\n"]
+    plan_lines = []
     for subtask in plan.subtasks:
         result = state["completed_outputs"].get(subtask.step_id, "No output recorded.")
         sections.append(f"## Step {subtask.step_id}: {subtask.title} ({subtask.assigned_specialist})\n{result}")
+        plan_lines.append(f"- Step {subtask.step_id} ({subtask.assigned_specialist}): {subtask.title}")
 
     final_report = "\n\n".join(sections)
+
+    MEMORY.save_experience(
+        goal=plan.goal,
+        plan_summary="\n".join(plan_lines),
+        final_answer=final_report,
+    )
+    print("[Memory] Saved completed execution plan to ChromaDB.")
     return {"final_answer": final_report}
 
 

@@ -15,9 +15,14 @@ Flag `requires_human_approval=True` for any risky, irreversible, or low-confiden
 """
 
 
-def create_plan(user_goal: str) -> ExecutionPlan:
+def create_plan(user_goal: str, past_experiences: list[str] | None = None) -> ExecutionPlan:
+    memory_block = ""
+    if past_experiences:
+        joined = "\n\n---\n\n".join(past_experiences)
+        memory_block = f"\n\nRelevant Past Executions from Long-Term Memory:\n{joined}\n"
+
     response = generate_with_fallback(
-        contents=f"{SUPERVISOR_PROMPT}\n\nUser Goal: {user_goal}",
+        contents=f"{SUPERVISOR_PROMPT}{memory_block}\nUser Goal: {user_goal}",
         config={
             "response_mime_type": "application/json",
             "response_schema": ExecutionPlan,
