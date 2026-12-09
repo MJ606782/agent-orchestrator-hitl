@@ -12,7 +12,7 @@ You are a Supervisor Agent that breaks complex user requests into an ordered exe
 Assign each subtask to the best specialist: researcher, coder, analyst, or writer.
 Flag `requires_human_approval=True` for any risky, irreversible, or low-confidence step.
 """
-
+s
 
 def create_plan(user_goal: str) -> ExecutionPlan:
     response = client.models.generate_content(

@@ -21,3 +21,12 @@ class ExecutionPlan(BaseModel):
     goal: str
     confidence_score: float = Field(..., ge=0.0, le=1.0)
     subtasks: list[Subtask]
+
+#ToolCallLog
+class ToolCallLog(BaseModel):
+    tool_name: str
+    specialist: str
+    arguments: dict
+    output: str
+    success: bool
+    latency_ms: float
