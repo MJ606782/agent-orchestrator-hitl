@@ -30,3 +30,13 @@ class ToolCallLog(BaseModel):
     output: str
     success: bool
     latency_ms: float
+
+#Reviewer agent
+class ReviewResult(BaseModel):
+    passed: bool = Field(
+        ..., description="True only if the output completely and accurately satisfies the subtask instructions"
+    )
+    score: float = Field(..., ge=0.0, le=1.0, description="Quality score from 0.0 to 1.0")
+    feedback: str = Field(
+        ..., description="Specific actionable feedback if passed is False, or brief confirmation if True"
+    )

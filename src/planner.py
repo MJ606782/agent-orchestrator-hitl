@@ -1,7 +1,8 @@
 import os
 from dotenv import load_dotenv
 from google import genai
-from schemas import ExecutionPlan
+from src.llm import generate_with_fallback
+from src.schemas import ExecutionPlan
 
 load_dotenv()
 
@@ -12,11 +13,10 @@ You are a Supervisor Agent that breaks complex user requests into an ordered exe
 Assign each subtask to the best specialist: researcher, coder, analyst, or writer.
 Flag `requires_human_approval=True` for any risky, irreversible, or low-confidence step.
 """
-s
+
 
 def create_plan(user_goal: str) -> ExecutionPlan:
-    response = client.models.generate_content(
-        model=os.getenv("MODEL_NAME", "gemini-2.5-flash"),
+    response = generate_with_fallback(
         contents=f"{SUPERVISOR_PROMPT}\n\nUser Goal: {user_goal}",
         config={
             "response_mime_type": "application/json",

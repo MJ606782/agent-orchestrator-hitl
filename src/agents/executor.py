@@ -4,6 +4,7 @@ from google import genai
 from google.genai import types
 from src.schemas import Subtask
 from src.tools.registry import ToolRegistry, build_default_registry
+from src.llm import generate_with_fallback
 
 load_dotenv()
 
@@ -17,6 +18,13 @@ def run_specialist_subtask(
 ) -> str:
     """Execute a single Subtask using a bounded multi-turn tool-calling loop."""
     allowed_tools = registry.get_tools_for_specialist(subtask.assigned_specialist)
+
+    system_prompt = (
+        f"You are an expert {subtask.assigned_specialist} agent. "
+        "Use your assigned tools efficiently (1 to 2 tool calls maximum). "
+        "As soon as you have the needed facts or execution output, stop calling tools "
+        "and write a clear, concise final answer."
+    )
 
     # Disable automatic SDK execution so our ToolRegistry controls permissions & logging
     config = types.GenerateContentConfig(
@@ -39,14 +47,10 @@ def run_specialist_subtask(
         )
     ]
 
-    model_name = os.getenv("MODEL_NAME", "gemini-2.5-flash")
+    
 
     for turn in range(1, max_turns + 1):
-        response = client.models.generate_content(
-            model=model_name,
-            contents=messages,
-            config=config,
-        )
+        response = generate_with_fallback(contents=messages, config=config)
 
         # Append the model's response (which may contain text and/or function calls)
         model_content = response.candidates[0].content
